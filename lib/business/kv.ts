@@ -1,5 +1,6 @@
 import { createClient } from 'redis';
 import { Mutex } from 'async-mutex';
+import { z } from 'zod';
 
 /**
  * Builds a connection URI from the discrete variables a Helm deployment
@@ -41,6 +42,20 @@ export function redisUriFromParts(): string | undefined {
   return `${scheme}://${credentials}${authority}:${port}${db ? `/${db}` : ''}`;
 }
 
+export const UPLOAD_TOKEN_PATTERN = /^[A-Za-z0-9_-]{64}$/;
+
+export function isValidUploadToken(token: string): boolean {
+  return UPLOAD_TOKEN_PATTERN.test(token);
+}
+
+const uploadTokenPayloadSchema = z.object({
+  accessToken: z.string().min(1),
+  purpose: z.string().min(1),
+  projectId: z.string().min(1).optional(),
+});
+
+export type UploadTokenPayload = z.infer<typeof uploadTokenPayloadSchema>;
+
 class KVStore {
   private client: ReturnType<typeof createClient> | undefined = undefined;
   private uri: string;
@@ -69,41 +84,68 @@ class KVStore {
     return client;
   }
 
-  async set(token: string, accessToken: string) {
+  private uploadTokenKey(token: string): string {
+    if (!isValidUploadToken(token)) {
+      throw new Error('Invalid upload token format');
+    }
+    return `upload_token:${token}`;
+  }
+
+  private fileIdKey(token: string): string {
+    if (!isValidUploadToken(token)) {
+      throw new Error('Invalid upload token format');
+    }
+    return `file_id:${token}`;
+  }
+
+  async setUploadToken(token: string, payload: UploadTokenPayload) {
+    const key = this.uploadTokenKey(token);
+    const validated = uploadTokenPayloadSchema.parse(payload);
     const client = await this.getClient();
-    await client.set(token, accessToken, {
+    await client.set(key, JSON.stringify(validated), {
       expiration: {
         type: 'EX',
-        value: 600, // 10 minutes
+        value: 600,
       },
     });
   }
 
-  async get(token: string) {
+  async hasUploadToken(token: string): Promise<boolean> {
+    const key = this.uploadTokenKey(token);
     const client = await this.getClient();
-    return await client.get(token);
+    return (await client.exists(key)) > 0;
+  }
+
+  async consumeUploadToken(token: string): Promise<UploadTokenPayload | null> {
+    const key = this.uploadTokenKey(token);
+    const client = await this.getClient();
+    const raw = await client.getDel(key);
+    if (!raw) {
+      return null;
+    }
+    try {
+      const result = uploadTokenPayloadSchema.safeParse(JSON.parse(raw));
+      return result.success ? result.data : null;
+    } catch {
+      return null;
+    }
   }
 
   async setFileId(token: string, fileId: string) {
-    const key = `file_id:${token}`;
+    const key = this.fileIdKey(token);
     const client = await this.getClient();
     await client.set(key, fileId, {
       expiration: {
         type: 'EX',
-        value: 3600, // 1 hour
+        value: 3600,
       },
     });
   }
 
   async getFileId(token: string) {
-    const key = `file_id:${token}`;
+    const key = this.fileIdKey(token);
     const client = await this.getClient();
     return await client.get(key);
-  }
-
-  async delete(token: string) {
-    const client = await this.getClient();
-    await client.del(token);
   }
 }
 

@@ -31,6 +31,17 @@ const nextConfig = {
     '/split/mcp': LITEPARSE_TRACE_INCLUDES,
     '/split/[configId]/mcp': LITEPARSE_TRACE_INCLUDES,
   },
+  async headers() {
+    return [
+      {
+        source: '/upload/:token',
+        headers: [
+          { key: 'Cache-Control', value: 'no-store' },
+          { key: 'Referrer-Policy', value: 'no-referrer' },
+        ],
+      },
+    ];
+  },
   async rewrites() {
     return [
       // Keeps the published /index/mcp URL while the files live outside a
