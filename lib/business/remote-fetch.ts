@@ -1,28 +1,14 @@
 import 'server-only';
 import { lookup } from 'node:dns/promises';
-import { isIP } from 'node:net';
+import http, {
+  type IncomingHttpHeaders,
+  type IncomingMessage,
+} from 'node:http';
+import https from 'node:https';
+import { isIP, type LookupFunction } from 'node:net';
+import { pipeline, Readable, type Transform } from 'node:stream';
+import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 import { getLogger } from '../observability/logger';
-
-/**
- * Fetching a URL the caller chose, from inside our network.
- *
- * `uploadFileByUrl` hands a caller-supplied URL to the server and returns what
- * comes back, which makes the server a proxy into whatever it can reach. That
- * matters more since API keys became a supported credential: the tool is the
- * only upload route open to them, and a self-hosted deployment sits inside the
- * customer's own network, next to metadata endpoints and internal services.
- *
- * The realistic attacker here is not the account holder — they are
- * authenticated already — but a document that talks the agent into fetching
- * something. That attacker picks the URL and does not usually control DNS.
- *
- * KNOWN GAP: an attacker who *does* control DNS can answer the check below with
- * a public address and the connection itself with a private one. Closing that
- * means pinning the resolved address onto the socket with a custom lookup,
- * which global fetch does not expose. Until then this stops URLs that name
- * internal hosts, literal internal addresses, and redirects into them, and does
- * not stop rebinding.
- */
 
 export class BlockedUrlError extends Error {
   constructor(message: string) {
@@ -31,34 +17,22 @@ export class BlockedUrlError extends Error {
   }
 }
 
-/**
- * A deployment inside a corporate network may legitimately hold its documents
- * on an internal host, so the block is opt-out rather than absolute. Off unless
- * an operator sets it, and never inferred from the auth mode: self-hosting does
- * not by itself mean the operator wants the server reaching its own subnet.
- */
+// Opt-in only; never inferred from deployment or auth mode.
 function privateHostsAllowed(): boolean {
   return process.env.ALLOW_PRIVATE_UPLOAD_HOSTS?.trim() === 'true';
 }
 
-/**
- * Redirects are followed by hand so each hop is checked.
- *
- * Ten rather than a tighter number because the code this replaced used the
- * platform default of twenty, and real document links spend hops freely:
- * http to https, apex to www, a login bounce, then a signed storage URL.
- * Refusing at three would have turned a working SharePoint or Drive link into
- * an error, which is the failure this guard is least allowed to cause.
- */
+// Followed manually so every redirect hop is re-validated.
 const MAX_REDIRECTS = 10;
-
-// Two deadlines, not one clock over the whole call: a single budget cannot tell
-// a stalled transfer from a large one that is still arriving, and would cut both.
 const HEADERS_BUDGET_MS = 30_000;
 const BODY_IDLE_MS = 30_000;
 
-// Rejects when no chunk arrives for idleMs. A download that keeps producing
-// bytes is never interrupted, however long it runs.
+const DEFAULT_REQUEST_HEADERS = {
+  'User-Agent': 'LlamaCloud-MCP/1.0',
+  Accept: '*/*',
+  'Accept-Encoding': 'gzip, deflate, br',
+} as const;
+
 function idleBounded(response: Response, idleMs: number): Response {
   if (!response.body) {
     return response;
@@ -117,19 +91,21 @@ function ipv4ToInt(address: string): number | undefined {
   return value;
 }
 
-/** CIDR blocks that never belong to a document on the public internet. */
 const BLOCKED_V4: ReadonlyArray<readonly [string, number]> = [
-  ['0.0.0.0', 8], // "this network"
-  ['10.0.0.0', 8], // RFC1918
-  ['100.64.0.0', 10], // carrier-grade NAT
-  ['127.0.0.0', 8], // loopback
-  ['169.254.0.0', 16], // link-local, and cloud metadata at 169.254.169.254
-  ['172.16.0.0', 12], // RFC1918
-  ['192.0.0.0', 24], // IETF protocol assignments
-  ['192.168.0.0', 16], // RFC1918
-  ['198.18.0.0', 15], // benchmarking
-  ['224.0.0.0', 4], // multicast
-  ['240.0.0.0', 4], // reserved, includes 255.255.255.255
+  ['0.0.0.0', 8],
+  ['10.0.0.0', 8],
+  ['100.64.0.0', 10],
+  ['127.0.0.0', 8],
+  ['169.254.0.0', 16],
+  ['172.16.0.0', 12],
+  ['192.0.0.0', 24],
+  ['192.0.2.0', 24],
+  ['192.168.0.0', 16],
+  ['198.18.0.0', 15],
+  ['198.51.100.0', 24],
+  ['203.0.113.0', 24],
+  ['224.0.0.0', 4],
+  ['240.0.0.0', 4],
 ];
 
 function isBlockedV4(address: string): boolean {
@@ -143,14 +119,7 @@ function isBlockedV4(address: string): boolean {
   });
 }
 
-/**
- * Expand an IPv6 address into its eight 16-bit groups.
- *
- * Ranges have to be matched on the expanded form, not on the text: the same
- * address has many spellings, and `URL` picks its own. `[::ffff:169.254.169.254]`
- * comes back out of the parser as `[::ffff:a9fe:a9fe]`, so a check that only
- * recognises the dotted spelling misses the address it was written to catch.
- */
+// Expand to eight 16-bit groups so alternate IPv6 spellings match uniformly.
 function expandV6(address: string): number[] | undefined {
   const value = address.toLowerCase().split('%')[0]!;
   const [head, tail, ...rest] = value.split('::');
@@ -159,7 +128,6 @@ function expandV6(address: string): number[] | undefined {
   const parse = (part: string): (number[] | undefined)[] => {
     if (part === '') return [[]];
     return part.split(':').map((group) => {
-      // A trailing dotted quad ("::ffff:1.2.3.4") stands for two groups.
       if (group.includes('.')) {
         const quad = ipv4ToInt(group);
         return quad === undefined ? undefined : [quad >>> 16, quad & 0xffff];
@@ -206,11 +174,12 @@ function isBlockedV6(address: string): boolean {
   ];
   const topSixZero = a === 0 && b === 0 && c === 0 && d === 0 && e === 0;
 
-  // An IPv4 address wearing an IPv6 coat reaches the same host, whichever
-  // prefix carries it: ::ffff:0:0/96 mapped, ::/96 the deprecated compatible
-  // form (which also covers ::1 and ::), 64:ff9b::/96 NAT64.
+  // Unwrap IPv4-mapped, IPv4-compatible, IPv4-translated, and NAT64 prefixes.
   if (topSixZero && (f === 0xffff || f === 0))
     return isBlockedV4(embeddedV4(groups));
+  if (a === 0 && b === 0 && c === 0 && d === 0 && e === 0xffff && f === 0) {
+    return isBlockedV4(embeddedV4(groups));
+  }
   if (
     a === 0x0064 &&
     b === 0xff9b &&
@@ -221,18 +190,21 @@ function isBlockedV6(address: string): boolean {
   ) {
     return isBlockedV4(embeddedV4(groups));
   }
-  // 2002::/16 6to4 carries its gateway's IPv4 address in the next two groups.
+  if (a === 0x0064 && b === 0xff9b && c === 0x0001) return true;
+  if (a === 0x0100 && b === 0 && c === 0 && d === 0) return true;
+  if (a === 0x2001 && (b & 0xfe00) === 0x0000) return true;
+  if (a === 0x2001 && b === 0x0db8) return true;
+  // 2002::/16 6to4 embeds its gateway IPv4 address in the second and third groups.
   if (a === 0x2002) {
     return isBlockedV4([b >>> 8, b & 0xff, c >>> 8, c & 0xff].join('.'));
   }
+  if (a === 0x3fff && (b & 0xf000) === 0x0000) return true;
+  if (a === 0x5f00) return true;
 
-  if ((a & 0xfe00) === 0xfc00) return true; // fc00::/7 unique-local
-  if ((a & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-  // fec0::/10 site-local. Deprecated by RFC 3879 and caught by neither mask
-  // above, but still configured on older enterprise equipment — which is the
-  // network a self-hosted deployment sits in.
+  if ((a & 0xfe00) === 0xfc00) return true;
+  if ((a & 0xffc0) === 0xfe80) return true;
   if ((a & 0xffc0) === 0xfec0) return true;
-  if ((a & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+  if ((a & 0xff00) === 0xff00) return true;
   return false;
 }
 
@@ -243,70 +215,239 @@ export function isBlockedAddress(address: string): boolean {
   return true;
 }
 
-/**
- * Reject the URL unless every address it resolves to is routable on the public
- * internet. Every address, not the first: a name that answers with one public
- * and one private address would otherwise pass and then connect to either.
- */
-/**
- * One message for both "no such name" and "resolves somewhere private".
- *
- * Answering those differently tells a caller which internal names exist, and
- * that they are internally addressed — walking wiki.internal, vault.internal
- * and reading the difference is exactly the enumeration this guard is meant to
- * prevent. The operator still gets the distinction, in the log.
- */
+type ResolvedAddress = {
+  address: string;
+  family: 4 | 6;
+};
+
+const NULL_BODY_STATUSES = new Set([204, 205, 304]);
+
 function unreachable(url: URL): BlockedUrlError {
   return new BlockedUrlError(
     `"${url.hostname}" could not be fetched. Provide a publicly reachable URL.`
   );
 }
 
-async function assertReachable(url: URL): Promise<void> {
+async function resolvePublicAddresses(
+  url: URL
+): Promise<ResolvedAddress[] | undefined> {
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
     throw new BlockedUrlError(
       `Only http and https URLs can be fetched, not "${url.protocol}".`
     );
   }
   if (privateHostsAllowed()) {
-    return;
+    return undefined;
   }
 
   const hostname = url.hostname.replace(/^\[|\]$/g, '');
-  let addresses: string[];
-  if (isIP(hostname)) {
-    addresses = [hostname];
+  let resolved: ResolvedAddress[];
+  const ipFamily = isIP(hostname);
+  if (ipFamily === 4 || ipFamily === 6) {
+    resolved = [{ address: hostname, family: ipFamily }];
   } else {
     try {
-      addresses = (await lookup(hostname, { all: true })).map((a) => a.address);
+      resolved = (await lookup(hostname, { all: true })).map((entry) => ({
+        address: entry.address,
+        family: entry.family as 4 | 6,
+      }));
     } catch {
       getLogger().debug(`Upload URL host did not resolve: ${url.hostname}`);
       throw unreachable(url);
     }
   }
 
-  if (addresses.length === 0 || addresses.some(isBlockedAddress)) {
+  if (
+    resolved.length === 0 ||
+    resolved.some((entry) => isBlockedAddress(entry.address))
+  ) {
     getLogger().warn(
       `Upload URL host resolves into blocked space: ${url.hostname}`
     );
     throw unreachable(url);
   }
+  return resolved;
 }
 
-/**
- * GET a caller-supplied URL, checking the destination at every hop.
- *
- * Redirects are followed manually because the check has to run again on each
- * one — a public URL answering 302 to `http://169.254.169.254/` is the same
- * attack with one extra step, and automatic following would take it.
- */
+function createPinnedLookup(
+  url: URL,
+  addresses: readonly ResolvedAddress[]
+): LookupFunction {
+  return (_hostname, options, callback) => {
+    const family = typeof options === 'number' ? options : options.family;
+    const all = typeof options === 'object' && Boolean(options.all);
+    const filtered = family
+      ? addresses.filter((entry) => entry.family === family)
+      : [...addresses];
+
+    if (
+      filtered.length === 0 ||
+      filtered.some((entry) => isBlockedAddress(entry.address))
+    ) {
+      if (all) {
+        callback(unreachable(url), []);
+      } else {
+        callback(unreachable(url), '', 4);
+      }
+      return;
+    }
+
+    if (all) {
+      callback(null, filtered);
+      return;
+    }
+    callback(null, filtered[0]!.address, filtered[0]!.family);
+  };
+}
+
+function toWebHeaders(rawHeaders: IncomingHttpHeaders): Headers {
+  const headers = new Headers();
+  for (const [key, value] of Object.entries(rawHeaders)) {
+    if (value === undefined) continue;
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        headers.append(key, item);
+      }
+    } else {
+      headers.set(key, value);
+    }
+  }
+  return headers;
+}
+
+function decodedStream(res: IncomingMessage, headers: Headers): Readable {
+  const rawEncoding = headers.get('content-encoding')?.trim().toLowerCase();
+  if (!rawEncoding || rawEncoding === 'identity') {
+    return res;
+  }
+  const encodings = rawEncoding
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  const decoders: Transform[] = [];
+  for (let i = encodings.length - 1; i >= 0; i--) {
+    const encoding = encodings[i];
+    if (encoding === 'gzip' || encoding === 'x-gzip') {
+      decoders.push(createGunzip());
+    } else if (encoding === 'deflate') {
+      decoders.push(createInflate());
+    } else if (encoding === 'br') {
+      decoders.push(createBrotliDecompress());
+    } else {
+      return res;
+    }
+  }
+  const out = decoders[decoders.length - 1];
+  if (!out) {
+    return res;
+  }
+  headers.delete('content-encoding');
+  headers.delete('content-length');
+  pipeline([res, ...decoders], () => {});
+  return out;
+}
+
+function toWebResponse(res: IncomingMessage, url: URL): Response {
+  const status = res.statusCode ?? 500;
+  const statusText = res.statusMessage ?? '';
+  if (status < 200 || status > 599) {
+    res.on('error', () => {});
+    res.destroy();
+    throw unreachable(url);
+  }
+  const headers = toWebHeaders(res.headers);
+  if (NULL_BODY_STATUSES.has(status)) {
+    res.on('error', () => {});
+    res.resume();
+    return new Response(null, { status, statusText, headers });
+  }
+  const body = Readable.toWeb(
+    decodedStream(res, headers)
+  ) as ReadableStream<Uint8Array>;
+  return new Response(body, { status, statusText, headers });
+}
+
+function requestHop(
+  url: URL,
+  pinnedAddresses: readonly ResolvedAddress[] | undefined,
+  signal: AbortSignal
+): Promise<IncomingMessage> {
+  if (signal.aborted) {
+    return Promise.reject(
+      signal.reason ?? new DOMException('Aborted', 'AbortError')
+    );
+  }
+
+  const hostname = url.hostname.replace(/^\[|\]$/g, '');
+  const sniHost = hostname.replace(/\.$/, '');
+  const isHttps = url.protocol === 'https:';
+  const transport = isHttps ? https : http;
+  const customLookup = pinnedAddresses
+    ? createPinnedLookup(url, pinnedAddresses)
+    : undefined;
+
+  return new Promise<IncomingMessage>((resolve, reject) => {
+    let settled = false;
+    const finishResolve = (res: IncomingMessage) => {
+      if (settled) return;
+      settled = true;
+      resolve(res);
+    };
+    const finishReject = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(
+        signal.aborted && signal.reason !== undefined ? signal.reason : err
+      );
+    };
+
+    const req = transport.request(
+      {
+        protocol: url.protocol,
+        hostname,
+        port: url.port ? Number(url.port) : undefined,
+        path: `${url.pathname}${url.search}`,
+        method: 'GET',
+        headers: { ...DEFAULT_REQUEST_HEADERS, Host: url.host },
+        // Strip trailing dot for RFC 6066 SNI while connecting to the pinned IP.
+        servername: isHttps && sniHost && !isIP(sniHost) ? sniHost : undefined,
+        agent: false,
+        signal,
+        lookup: customLookup,
+      },
+      (res) => {
+        finishResolve(res);
+      }
+    );
+
+    if (pinnedAddresses) {
+      req.on('socket', (socket) => {
+        socket.once('connect', () => {
+          if (socket.remoteAddress && isBlockedAddress(socket.remoteAddress)) {
+            socket.destroy(unreachable(url));
+          }
+        });
+      });
+    }
+
+    req.on('upgrade', (_res, socket) => {
+      socket.destroy();
+      finishReject(unreachable(url));
+    });
+    req.on('close', () => {
+      finishReject(new Error('Connection closed before response'));
+    });
+    req.on('error', finishReject);
+    req.end();
+  });
+}
+
+/** GET a caller-supplied URL, validating and pinning each redirect hop. */
 export async function fetchRemoteFile(
   rawUrl: string,
   headersBudgetMs: number = HEADERS_BUDGET_MS,
   bodyIdleMs: number = BODY_IDLE_MS
 ): Promise<Response> {
-  // Spans every hop: the deadline is on reaching a final response, not on each
-  // request, and it stops once the headers are in so the body is not on it.
   const controller = new AbortController();
   const headersTimer = setTimeout(
     () =>
@@ -323,6 +464,7 @@ export async function fetchRemoteFile(
   try {
     url = new URL(rawUrl);
   } catch {
+    clearTimeout(headersTimer);
     throw new BlockedUrlError(`"${rawUrl}" is not a valid URL.`);
   }
 
@@ -340,26 +482,25 @@ async function followRedirects(
   bodyIdleMs: number
 ): Promise<Response> {
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    await assertReachable(url);
-    const response = await fetch(url, {
-      method: 'GET',
-      redirect: 'manual',
-      signal,
-    });
+    const pinnedAddresses = await resolvePublicAddresses(url);
+    const incoming = await requestHop(url, pinnedAddresses, signal);
+    const status = incoming.statusCode ?? 500;
 
-    const isRedirect = response.status >= 300 && response.status < 400;
-    if (!isRedirect) {
-      return idleBounded(response, bodyIdleMs);
+    const isRedirect = status >= 300 && status < 400;
+    const rawLocation = incoming.headers.location;
+    const location = Array.isArray(rawLocation) ? rawLocation[0] : rawLocation;
+    if (!isRedirect || !location) {
+      return idleBounded(toWebResponse(incoming, url), bodyIdleMs);
     }
 
-    const location = response.headers.get('location');
-    if (!location) {
-      return idleBounded(response, bodyIdleMs);
+    incoming.on('error', () => {});
+    incoming.destroy();
+    let next: URL;
+    try {
+      next = new URL(location, url);
+    } catch {
+      throw new BlockedUrlError(`Invalid redirect location "${location}".`);
     }
-    // Nothing reads a redirect's body, and an abandoned one keeps its
-    // connection out of the pool until GC gets to it.
-    await response.body?.cancel();
-    const next = new URL(location, url);
     getLogger().debug(`Following redirect to ${next.hostname}`);
     url = next;
   }
