@@ -46,8 +46,9 @@ const WRITES = [
   'addFilesToDirectory',
   'createIndex',
   'syncIndex',
-  'createProjectApiKey',
 ];
+
+const DESTRUCTIVE_WRITES = ['createProjectApiKey'];
 
 async function listTools() {
   const server = new McpServer({ name: 'test', version: '0.0.0' });
@@ -85,7 +86,9 @@ describe('tool annotations', () => {
   it('covers every tool exactly once across the read-only and write sets', async () => {
     const tools = await listTools();
     const registered = tools.map((t) => t.name).sort();
-    expect(registered).toEqual([...READ_ONLY, ...WRITES].sort());
+    expect(registered).toEqual(
+      [...READ_ONLY, ...WRITES, ...DESTRUCTIVE_WRITES].sort()
+    );
   });
 
   // destructiveHint is redundant under readOnlyHint per the MCP spec, but
@@ -103,6 +106,15 @@ describe('tool annotations', () => {
       const tool = (await listTools()).find((t) => t.name === name);
       expect(tool?.annotations?.readOnlyHint).toBe(false);
       expect(tool?.annotations?.destructiveHint).toBe(false);
+    }
+  );
+
+  it.each(DESTRUCTIVE_WRITES)(
+    '%s is annotated as a destructive write',
+    async (name) => {
+      const tool = (await listTools()).find((t) => t.name === name);
+      expect(tool?.annotations?.readOnlyHint).toBe(false);
+      expect(tool?.annotations?.destructiveHint).toBe(true);
     }
   );
 
