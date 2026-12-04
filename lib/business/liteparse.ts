@@ -215,20 +215,64 @@ export function classifyPageTier(
   return tier;
 }
 
+export const MAX_LITEPARSE_FILE_BYTES = 100 * 1024 * 1024;
+export const LITEPARSE_FETCH_TIMEOUT_MS = 30_000;
+
 export async function getFile(
   client: LlamaCloud,
-  fileId: string
+  fileId: string,
+  maxBytes: number = MAX_LITEPARSE_FILE_BYTES,
+  timeoutMs: number = LITEPARSE_FETCH_TIMEOUT_MS
 ): Promise<Buffer> {
   const presigned_url = await client.files.content(fileId);
-  const response = await fetch(presigned_url.url);
+  const response = await fetch(presigned_url.url, {
+    signal: AbortSignal.timeout(timeoutMs),
+  });
   if (!response.ok) {
-    const text = await response.text();
+    await response.body?.cancel();
     throw new Error(
-      `Could not fetch the file associated with the provided ID. Status code: ${response.status}; Error detail: ${text}`
+      `Could not fetch the file associated with the provided ID (HTTP ${response.status}).`
     );
   }
-  const fileBlob = await response.arrayBuffer();
-  return Buffer.from(fileBlob);
+  const contentLengthHeader = response.headers.get('content-length');
+  if (contentLengthHeader !== null) {
+    const declaredLength = Number(contentLengthHeader);
+    if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+      await response.body?.cancel();
+      throw new Error(
+        `File exceeds maximum supported size of ${maxBytes} bytes.`
+      );
+    }
+  }
+  if (!response.body) {
+    const fileBlob = await response.arrayBuffer();
+    if (fileBlob.byteLength > maxBytes) {
+      throw new Error(
+        `File exceeds maximum supported size of ${maxBytes} bytes.`
+      );
+    }
+    return Buffer.from(fileBlob);
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel();
+        throw new Error(
+          `File exceeds maximum supported size of ${maxBytes} bytes.`
+        );
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, totalBytes);
 }
 
 export async function isComplex({

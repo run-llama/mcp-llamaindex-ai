@@ -1,3 +1,4 @@
+import { invalidConfigIdResponse, isValidConfigId } from '@/lib/mcp/config-id';
 import { buildMcpRouteHandler } from '@/lib/mcp/handler';
 import {
   registerGetUploadUrlTool,
@@ -22,6 +23,9 @@ type RouteContext = {
 
 async function route(request: Request, context: RouteContext) {
   const { configId } = await context.params;
+  if (!isValidConfigId(configId)) {
+    return invalidConfigIdResponse();
+  }
 
   const handler = buildMcpRouteHandler(
     (server) => {

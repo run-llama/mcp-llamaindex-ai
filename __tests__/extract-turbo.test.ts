@@ -65,6 +65,14 @@ function text(result: Awaited<ReturnType<typeof call>>) {
   return (result.content as { type: string; text: string }[])[0]!.text;
 }
 
+function unwrapUntrustedJson(wrapped: string): unknown {
+  const match = wrapped.match(
+    /^<untrusted-document-content[^>]*>\n([\s\S]*)\n<\/untrusted-document-content>$/
+  );
+  expect(match).not.toBeNull();
+  return JSON.parse(match![1]!);
+}
+
 describe('extractFileTurbo', () => {
   beforeEach(() => run.mockClear());
 
@@ -77,7 +85,7 @@ describe('extractFileTurbo', () => {
     expect(params.configuration.data_schema).toEqual(SCHEMA);
     expect(params.configuration_id).toBeUndefined();
 
-    expect(JSON.parse(text(result))).toEqual({
+    expect(unwrapUntrustedJson(text(result))).toEqual({
       data: { total: 42 },
       jobId: 'job-test',
       pagesBilled: 2,
@@ -138,7 +146,7 @@ describe('extractFileTurbo', () => {
     });
     const result = await call({ dataSchema: SCHEMA });
 
-    expect(JSON.parse(text(result))).toEqual({
+    expect(unwrapUntrustedJson(text(result))).toEqual({
       data: { total: 7 },
       jobId: 'job-test',
       pagesBilled: null,

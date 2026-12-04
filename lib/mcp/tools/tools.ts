@@ -47,6 +47,7 @@ import { randomBytes } from 'node:crypto';
 import { getKVStore } from '@/lib/business/kv';
 import { BlockedUrlError, fetchRemoteFile } from '@/lib/business/remote-fetch';
 import { isComplex, litParse } from '@/lib/business/liteparse';
+import { assertValidConfigId } from '@/lib/mcp/config-id';
 
 const tracer = trace.getTracer('mcp-tools');
 
@@ -461,7 +462,8 @@ export function registerGetUserProjectsTool(server: McpServer) {
 export function registerParseFileTool(server: McpServer) {
   server.tool(
     'parseFile',
-    'Parse a file providing its file ID, retrieving markdown or plain text content of the file. Use with file IDs obtained with the getUploadUrl/uploadFileByUrl tool or that the user provided',
+    'Parse a file providing its file ID, retrieving markdown or plain text content of the file. Use with file IDs obtained with the getUploadUrl/uploadFileByUrl tool or that the user provided.' +
+      UNTRUSTED_TOOL_RESULT_NOTE,
     {
       fileId: z
         .string()
@@ -524,12 +526,14 @@ export function registerParseFileTool(server: McpServer) {
           });
           logger.info(`Successfully parsed ${redactFileId(args.fileId)}`);
           span.end();
+          const parsedText = result.markdown ?? result.text;
           return {
             content: [
               {
                 type: 'text',
-                text:
-                  result.markdown ?? result.text ?? 'No parsed text available',
+                text: parsedText
+                  ? wrapUntrustedDocumentText(parsedText)
+                  : 'No parsed text available',
               },
             ],
           } as {
@@ -553,7 +557,8 @@ export function registerParseFileTool(server: McpServer) {
 export function registerLitParseTool(server: McpServer) {
   server.tool(
     'parseWithLiteParse',
-    'Parse a PDF file with LiteParse, a fast, in-process parser that does not consume credits from the LlamaParse Platform. The tool needs a file ID obtained with the getUploadUrl/uploadFileByUrl tool or provided by the user. Only works with PDF files.',
+    'Parse a PDF file with LiteParse, a fast, in-process parser that does not consume credits from the LlamaParse Platform. The tool needs a file ID obtained with the getUploadUrl/uploadFileByUrl tool or provided by the user. Only works with PDF files.' +
+      UNTRUSTED_TOOL_RESULT_NOTE,
     {
       fileId: z.string().describe('ID of the file to parse.'),
       pages: z
@@ -608,7 +613,9 @@ export function registerLitParseTool(server: McpServer) {
             content: [
               {
                 type: 'text',
-                text: JSON.stringify(result, undefined, 2),
+                text: wrapUntrustedDocumentText(
+                  JSON.stringify(result, undefined, 2)
+                ),
               },
             ],
           } as {
@@ -702,6 +709,9 @@ export function registerClassifyFileTool(
   server: McpServer,
   fixedConfigurationId?: string
 ) {
+  if (fixedConfigurationId !== undefined) {
+    assertValidConfigId(fixedConfigurationId);
+  }
   const schema: Record<string, z.ZodTypeAny> = {
     fileId: z
       .string()
@@ -730,9 +740,11 @@ export function registerClassifyFileTool(
       .string()
       .describe('Project ID that the tool should use.');
   }
-  const description = fixedConfigurationId
-    ? `Classify a file using the saved classify configuration ${fixedConfigurationId}. Provide the file ID (as returned by the upload tool or supplied by the user); the categories are pulled from the saved configuration.`
-    : 'Classify a file (based on specific categories) providing its file ID. Use with file IDs obtained with the getUploadUrl/uploadFileByUrl tool or that the user provided';
+  const description =
+    (fixedConfigurationId
+      ? `Classify a file using the saved classify configuration ${fixedConfigurationId}. Provide the file ID (as returned by the upload tool or supplied by the user); the categories are pulled from the saved configuration.`
+      : 'Classify a file (based on specific categories) providing its file ID. Use with file IDs obtained with the getUploadUrl/uploadFileByUrl tool or that the user provided.') +
+    UNTRUSTED_TOOL_RESULT_NOTE;
   server.tool(
     'classifyFile',
     description,
@@ -775,7 +787,7 @@ export function registerClassifyFileTool(
             content: [
               {
                 type: 'text',
-                text: result.asString(),
+                text: wrapUntrustedDocumentText(result.asString()),
               },
             ],
           } as {
@@ -800,6 +812,9 @@ export function registerSplitFileTool(
   server: McpServer,
   fixedConfigurationId?: string
 ) {
+  if (fixedConfigurationId !== undefined) {
+    assertValidConfigId(fixedConfigurationId);
+  }
   const schema: Record<string, z.ZodTypeAny> = {
     fileId: z
       .string()
@@ -830,9 +845,11 @@ export function registerSplitFileTool(
       .string()
       .describe('Project ID that the tool should use.');
   }
-  const description = fixedConfigurationId
-    ? `Split a file into category-based segments using the saved split configuration ${fixedConfigurationId}. Provide the file ID (as returned by the upload tool or supplied by the user); the categories and splitting strategy are pulled from the saved configuration.`
-    : 'Split a file into category-based segments providing its file ID. Use with file IDs obtained with the getUploadUrl/uploadFileByUrl tool or that the user provided';
+  const description =
+    (fixedConfigurationId
+      ? `Split a file into category-based segments using the saved split configuration ${fixedConfigurationId}. Provide the file ID (as returned by the upload tool or supplied by the user); the categories and splitting strategy are pulled from the saved configuration.`
+      : 'Split a file into category-based segments providing its file ID. Use with file IDs obtained with the getUploadUrl/uploadFileByUrl tool or that the user provided.') +
+    UNTRUSTED_TOOL_RESULT_NOTE;
   server.tool(
     'splitFile',
     description,
@@ -883,7 +900,7 @@ export function registerSplitFileTool(
             content: [
               {
                 type: 'text',
-                text: result.asString(),
+                text: wrapUntrustedDocumentText(result.asString()),
               },
             ],
           } as {
@@ -907,7 +924,8 @@ export function registerSplitFileTool(
 export function registerGenerateExtractionConfigTool(server: McpServer) {
   server.tool(
     'generateExtractionConfig',
-    'Generate the configuration to extract structured data from a specific file using the Extract service from the LlamaParse Platform. Provide a prompt describing what the schema of the extracted data, the ID of the file to extract and, optionally, a project ID.',
+    'Generate the configuration to extract structured data from a specific file using the Extract service from the LlamaParse Platform. Provide a prompt describing what the schema of the extracted data, the ID of the file to extract and, optionally, a project ID.' +
+      UNTRUSTED_TOOL_RESULT_NOTE,
     {
       fileId: z
         .string()
@@ -959,7 +977,9 @@ export function registerGenerateExtractionConfigTool(server: McpServer) {
               content: [
                 {
                   type: 'text',
-                  text: `Generated JSON schema for extraction:\n\n\`\`\`json\n${result[0]}\n\`\`\`\n\nConfiguration ID: ${result[1]}.\nIf you are satisfied with the generated schema, use the configuration ID to call the 'extract' tool to actually extract the structured data`,
+                  text: wrapUntrustedDocumentText(
+                    `Generated JSON schema for extraction:\n\n\`\`\`json\n${result[0]}\n\`\`\`\n\nConfiguration ID: ${result[1]}.\nIf you are satisfied with the generated schema, use the configuration ID to call the 'extract' tool to actually extract the structured data`
+                  ),
                 },
               ],
             } as {
@@ -983,6 +1003,9 @@ export function registerExtractFileTool(
   server: McpServer,
   fixedConfigurationId?: string
 ) {
+  if (fixedConfigurationId !== undefined) {
+    assertValidConfigId(fixedConfigurationId);
+  }
   const schema: Record<string, z.ZodTypeAny> = {
     fileId: z
       .string()
@@ -1007,9 +1030,11 @@ export function registerExtractFileTool(
       .string()
       .describe('Project ID that the tool should use.');
   }
-  const description = fixedConfigurationId
-    ? `Extract structured data from a file using the saved extraction configuration ${fixedConfigurationId}. Returns the extracted structured data.`
-    : 'Extract structured data from a file based on the configuration created with the `generateExtractionConfig` tool. Returns the extracted structured data.';
+  const description =
+    (fixedConfigurationId
+      ? `Extract structured data from a file using the saved extraction configuration ${fixedConfigurationId}. Returns the extracted structured data.`
+      : 'Extract structured data from a file based on the configuration created with the `generateExtractionConfig` tool. Returns the extracted structured data.') +
+    UNTRUSTED_TOOL_RESULT_NOTE;
   server.tool(
     'extractFile',
     description,
@@ -1047,7 +1072,7 @@ export function registerExtractFileTool(
             content: [
               {
                 type: 'text',
-                text: result,
+                text: wrapUntrustedDocumentText(result),
               },
             ],
           } as {
@@ -1070,7 +1095,8 @@ export function registerExtractFileTurboTool(server: McpServer) {
     'Extract structured data from a file in real time using the Turbo tier: one call, schema supplied inline, structured JSON back in seconds — no saved configuration step. ' +
       'Supply either a `templateId` from `searchSchemaTemplates` or an explicit `dataSchema` JSON Schema, plus a `fileId` from the upload tools. ' +
       'Turbo constraints: accepts only PDF, JPG and PNG; returns one object per document; produces no parse output; bills 35 credits/page. ' +
-      'Prefer this tool whenever response time is user-facing. For per_page or per_table_row extraction, other file types, or a reusable saved configuration, use `createExtractionConfigFromSchema` + `extractFile` instead.',
+      'Prefer this tool whenever response time is user-facing. For per_page or per_table_row extraction, other file types, or a reusable saved configuration, use `createExtractionConfigFromSchema` + `extractFile` instead.' +
+      UNTRUSTED_TOOL_RESULT_NOTE,
     {
       fileId: z
         .string()
@@ -1167,7 +1193,16 @@ export function registerExtractFileTurboTool(server: McpServer) {
             `Turbo-extracted ${redactFileId(args.fileId as string)} in job ${result.jobId}`
           );
           span.end();
-          return jsonResult(result);
+          return {
+            content: [
+              {
+                type: 'text',
+                text: wrapUntrustedDocumentText(
+                  JSON.stringify(result, null, 2)
+                ),
+              },
+            ],
+          } as ToolTextResponse;
         } catch (err) {
           logger.error(
             `An error occurred while extracting data with turbo: ${err}`
@@ -2318,7 +2353,7 @@ export function registerCreateProjectApiKeyTool(server: McpServer) {
     {
       title: 'Create Project API Key',
       readOnlyHint: false,
-      destructiveHint: false,
+      destructiveHint: true,
       idempotentHint: false,
       openWorldHint: true,
     },
