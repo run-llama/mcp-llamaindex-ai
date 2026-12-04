@@ -358,6 +358,7 @@ export function registerUploadFileByUrlTool(server: McpServer) {
         }
         logger.debug(`Downloading ${args.url}`);
         if (!response.ok) {
+          await response.body?.cancel();
           // The body is deliberately neither returned nor logged. This server
           // fetched it from a URL the caller chose, so echoing it back hands
           // the caller whatever the server could reach, and logging it puts the
