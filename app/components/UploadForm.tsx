@@ -2,16 +2,9 @@
 
 import { useRef, useState } from 'react';
 
-export default function UploadForm({
-  token,
-  projectId = undefined,
-}: {
-  token: string;
-  projectId?: string | undefined;
-}) {
+export default function UploadForm({ token }: { token: string }) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [file, setFile] = useState<File | null>(null);
-  const [purpose, setPurpose] = useState<string>('parse');
   const [success, setSuccess] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
@@ -23,7 +16,6 @@ export default function UploadForm({
 
   const handleClear = () => {
     setFile(null);
-    setPurpose('parse');
     setSuccess(null);
     setError(null);
     if (fileInputRef.current) fileInputRef.current.value = '';
@@ -37,16 +29,11 @@ export default function UploadForm({
     try {
       const formData = new FormData();
       formData.append('file', file);
-      // Relative: this page is served by the same app that serves the upload
-      // route. An absolute production origin makes the POST cross-origin on
-      // preview deployments and aliases -- it still succeeds and consumes the
-      // one-time token, but the response is unreadable, so a successful upload
-      // reports as a failure.
-      const url = new URL(`/api/upload/${token}`, window.location.origin);
-      url.searchParams.set('purpose', purpose);
-      if (projectId) {
-        url.searchParams.set('project_id', projectId);
-      }
+      // Relative URL keeps the POST same-origin on preview deployments.
+      const url = new URL(
+        `/api/upload/${encodeURIComponent(token)}`,
+        window.location.origin
+      );
 
       const res = await fetch(url.toString(), {
         method: 'POST',
@@ -77,26 +64,6 @@ export default function UploadForm({
       <div className="upload-container">
         <h1 className="upload-title">File Upload</h1>
         <>
-          <div className="upload-field">
-            <label htmlFor="purpose" className="upload-label">
-              Upload purpose (optional)
-            </label>
-            <select
-              id="purpose"
-              value={purpose}
-              className="upload-select"
-              onChange={(e) => setPurpose(e.target.value)}
-            >
-              <option value="parse">parse</option>
-              <option value="user_data">user_data</option>
-              <option value="classify">classify</option>
-              <option value="split">split</option>
-              <option value="extract">extract</option>
-              <option value="sheet">sheet</option>
-              <option value="agent_app">agent_app</option>
-            </select>
-          </div>
-
           <div className="upload-field">
             <label htmlFor="file" className="upload-label">
               File

@@ -197,10 +197,15 @@ export function registerGetUploadUrlTool(server: McpServer) {
         // burns a token and records a successful span for a failed call.
         const prodUrl = publicBaseUrl();
         const token = randomBytes(48).toString('base64url');
+        const purpose = args.purpose ?? 'parse';
         const kvStore = getKVStore();
         const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
         try {
-          await kvStore.set(token, authInfo!.token);
+          await kvStore.setUploadToken(token, {
+            accessToken: authInfo!.token,
+            projectId: args.projectId || undefined,
+            purpose,
+          });
           logger.debug('Token successfully generated');
         } catch (e) {
           const message = `An error occurred while generating the presigned url: ${e}`;
@@ -219,19 +224,11 @@ export function registerGetUploadUrlTool(server: McpServer) {
         }
         span.setAttribute('uploadUrl.success', true);
         span.end();
-        const base = `${prodUrl}/api/upload/${token}`;
-        const url = new URL(base);
-        url.searchParams.set('purpose', args.purpose ?? 'parse');
+        const url = new URL(`${prodUrl}/api/upload/${token}`);
         url.searchParams.set('expires_at', expiresAt);
-        if (args.projectId) {
-          url.searchParams.set('project_id', args.projectId);
-        }
         const presignedUrl = url.toString();
         const urlUpload = new URL(`${prodUrl}/upload/${token}`);
         urlUpload.searchParams.set('expires_at', expiresAt);
-        if (args.projectId) {
-          url.searchParams.set('project_id', args.projectId);
-        }
         return {
           content: [
             {
